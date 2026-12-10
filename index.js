@@ -126,10 +126,14 @@ async function startBot() {
                         process.exit(0);
                     }
                 });
+            } else if (statusCode === 515) {
+                // Reconnexion à chaud uniquement pour le scan QR (Code 515)
+                console.log('🔄 Reconnexion à chaud en cours (Code 515)...');
+                setTimeout(startBot, 2000);
             } else {
-                // 👇 LA CORRECTION EST ICI : On ne fait plus process.exit(0) !
-                console.log(`🔄 Reconnexion à chaud en cours (Code ${statusCode})...`);
-                setTimeout(startBot, 2000); // Relance WhatsApp sans éteindre le serveur web
+                // Redémarrage propre pour les autres coupures (500, 428...) afin que les tâches de fond reçoivent un sock neuf
+                console.log(`🔄 Coupure réseau (Code ${statusCode}). Redémarrage propre...`);
+                process.exit(0);
             }
         }
 
