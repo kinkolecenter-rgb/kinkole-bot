@@ -47,6 +47,17 @@ let currentQR = null;
 let isConnected = false;
 let processusDemarres = false; // 👈 Le fameux cadenas anti-doublon
 
+let activeSock = null;
+
+// 🔄 Proxy magique : redirige toujours les tâches de fond vers la connexion WhatsApp la plus récente !
+const sockProxy = new Proxy({}, {
+    get: (target, prop) => {
+        if (!activeSock) return undefined;
+        const val = activeSock[prop];
+        return typeof val === 'function' ? val.bind(activeSock) : val;
+    }
+});
+
 // LA CONNEXION LA PLUS SIMPLE ET ROBUSTE
 const redis = new Redis(process.env.REDIS_URL);
 
@@ -92,13 +103,20 @@ async function startBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: ['Kinkole Bot', 'Chrome', '2.0.0']
+        browser: ['Kinkole Bot', 'Chrome', '2.0.0'],
+        // 🛡️ Maintient la ligne active pour réduire drastiquement les codes 428 / 408
+        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000
     });
 
-    // Nouveau
+    // On met immédiatement à jour la référence active pour toutes les tâches de fond !
+    activeSock = sock;
+
     const creerContexte = require('./services/contexte');
     const contexteConv = creerContexte(redis);
-    const assistant = creerAssistant(sock, memoire, contexteConv, redis);
+    // 👇 On passe sockProxy au lieu de sock !
+    const assistant = creerAssistant(sockProxy, memoire, contexteConv, redis);
 
     sock.ev.on('creds.update', saveCreds);
 
@@ -121,19 +139,17 @@ async function startBot() {
                 
                 redis.keys('kinkole-session-v3:*').then(keys => {
                     if (keys.length > 0) {
-                        redis.del(keys).then(() => process.exit(0));
+                        // 👇 process.exit(1) force Railway à relancer le conteneur !
+                        redis.del(keys).then(() => process.exit(1));
                     } else {
-                        process.exit(0);
+                        process.exit(1);
                     }
                 });
-            } else if (statusCode === 515) {
-                // Reconnexion à chaud uniquement pour le scan QR (Code 515)
-                console.log('🔄 Reconnexion à chaud en cours (Code 515)...');
-                setTimeout(startBot, 2000);
             } else {
-                // Redémarrage propre pour les autres coupures (500, 428...) afin que les tâches de fond reçoivent un sock neuf
-                console.log(`🔄 Coupure réseau (Code ${statusCode}). Redémarrage propre...`);
-                process.exit(0);
+                // 👇 Reconnexion à chaud universelle (428, 408, 500, 515...) SANS couper le serveur !
+                // Grâce à sockProxy, le scan de sécurité utilisera automatiquement le nouveau sock.
+                console.log(`🔄 Micro-coupure (Code ${statusCode}). Reconnexion à chaud dans 3s...`);
+                setTimeout(startBot, 3000);
             }
         }
 
@@ -144,20 +160,21 @@ async function startBot() {
         
             setRedisClient(redis);
 
-            // 🛑 LE CADENAS ANTI-DOUBLON EST ICI 🛑
+            // 🛑 LE CADENAS ANTI-DOUBLON (Avec sockProxy !) 🛑
             if (!processusDemarres) {
-                lancerRattrapageAutomatique(sock, db);
-                initialiserTourDeControle(sock, etatAttente, memoire, redis);
+                lancerRattrapageAutomatique(sockProxy, db);
+                initialiserTourDeControle(sockProxy, etatAttente, memoire, redis);
                 planifierBriefs(assistant);
                 
-                processusDemarres = true; // On verrouille pour les prochaines reconnexions
+                processusDemarres = true;
                 console.log('🗼 Processus de fond activés (Sécurité anti-doublon ON)');
             } else {
-                console.log('🔄 Reconnexion réseau (Les processus tournent déjà, pas de doublon).');
+                console.log('🔄 Reconnexion réseau réussie (Tâches de fond automatiquement reliées au nouveau socket).');
             }
 
             // Pré-charger groupes destination
             setTimeout(async () => {
+                if (!isConnected) return;
                 const cibles = Object.values(config.groupesDestination).map(g => g.id);
                 for (const jid of cibles) {
                     try {
@@ -171,6 +188,7 @@ async function startBot() {
         }
     });
 
+    
     sock.ev.on('messages.upsert', async (payload) => {
         try {
             const msg = payload.messages[0];
